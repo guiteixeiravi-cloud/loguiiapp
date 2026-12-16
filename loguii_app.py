@@ -39,16 +39,22 @@ arquivo_historico = os.path.join(diretorio_atual, "historico_rotas.json")
 arquivo_pendentes = os.path.join(diretorio_atual, "pendentes.json")
 
 # ==========================================================
-# 🐙 INTEGRAÇÃO COM GITHUB (BANCO DE DADOS EM NUVEM)
+# 🐙 INTEGRAÇÃO COM GITHUB (VIA STREAMLIT SECRETS)
 # ==========================================================
 def _get_github_config():
+    token = ""
+    repo = "guiteixeiravi-cloud/loguiiapp"
+    branch = "main"
     try:
-        token = st.secrets.get("GITHUB_TOKEN", "")
-        repo = st.secrets.get("GITHUB_REPO", "")
-        branch = st.secrets.get("GITHUB_BRANCH", "main")
-        return token, repo, branch
+        if "GITHUB_TOKEN" in st.secrets:
+            token = st.secrets["GITHUB_TOKEN"]
+        if "GITHUB_REPO" in st.secrets and st.secrets["GITHUB_REPO"]:
+            repo = st.secrets["GITHUB_REPO"]
+        if "GITHUB_BRANCH" in st.secrets and st.secrets["GITHUB_BRANCH"]:
+            branch = st.secrets["GITHUB_BRANCH"]
     except Exception:
-        return "", "", "main"
+        pass
+    return token, repo, branch
 
 def _salvar_json_github(nome_arquivo, dados, caminho_local):
     # Sempre salva uma cópia local primeiro por segurança
@@ -108,14 +114,12 @@ def _carregar_json_github(nome_arquivo, caminho_local):
                 conteudo_b64 = res.json().get("content", "")
                 texto = base64.b64decode(conteudo_b64).decode("utf-8")
                 dados = json.loads(texto)
-                # Atualiza cache local
                 with open(caminho_local, "w", encoding="utf-8") as f:
                     json.dump(dados, f, ensure_ascii=False, indent=4)
                 return dados
         except Exception:
             pass
 
-    # Fallback: carrega do arquivo local se GitHub não estiver configurado ou offline
     if os.path.exists(caminho_local):
         try:
             with open(caminho_local, "r", encoding="utf-8") as f:
@@ -446,12 +450,11 @@ if st.session_state.autenticado and st.session_state.pagina_atual == "loguii":
         voltar_menu()
     st.sidebar.divider()
 
-    # Indicador discreto de conexão na barra lateral
     gh_token, gh_repo, _ = _get_github_config()
     if gh_token and gh_repo:
         st.sidebar.caption(f"🟢 Nuvem GitHub conectada ({gh_repo})")
     else:
-        st.sidebar.caption("🟡 Modo Local (Configure GITHUB_TOKEN e GITHUB_REPO nos Secrets)")
+        st.sidebar.caption("🟡 Modo Local (Configure GITHUB_TOKEN nos Secrets do Streamlit)")
 
     # --- PLANILHA DE CLIENTES ---
     @st.cache_data
@@ -897,4 +900,237 @@ if st.session_state.autenticado and st.session_state.pagina_atual == "loguii":
                 c.showPage()
                 y = altura - 50
                 
-            prefixo = f"
+            prefixo = f"[URGENTE {p.get('horario', '')}] " if p.get('urgente') else ""
+            num_pedido_str = f" | Pedido: {p.get('pedido_num')}" if p.get('pedido_num') else ""
+            
+            if p.get('urgente'):
+                c.setFillColorRGB(0.8, 0, 0)
+                
+            c.setFont("Helvetica-Bold", 12)
+            c.drawString(50, y, f"[{idx+1}] {prefixo}Cliente: {p['cliente']}{num_pedido_str}")
+            c.setFillColorRGB(0, 0, 0) 
+            c.rect(largura - 70, y - 10, 15, 15)
+            y -= 15
+            
+            c.setFont("Helvetica", 11)
+            c.drawString(50, y, f"Endereço: {p['endereco']}")
+            y -= 15
+            
+            if p.get('itens'):
+                y -= 5
+                c.setFont("Helvetica-Bold", 10)
+                c.drawString(50, y, "Itens a Carregar:")
+                y -= 15
+                c.setFont("Helvetica", 10)
+                for item in p['itens']:
+                    if y < 50:
+                        c.showPage()
+                        y = altura - 50
+                    c.rect(50, y, 10, 10) 
+                    c.drawString(65, y + 2, item[:85] + "..." if len(item) > 85 else item)
+                    y -= 15
+            y -= 5
+            c.line(50, y, largura - 50, y)
+            y -= 25
+            
+        c.setFont("Helvetica-Bold", 12)
+        c.drawString(50, y, "📍 RETORNO: Base União Embalagens")
+        y -= 15
+        c.setFont("Helvetica", 11)
+        c.drawString(50, y, "Endereço: Rua Doutor Ivom Rodrigues Pereira, 5078")
+        c.save()
+        buffer.seek(0)
+        return buffer
+
+    def otimizar_rota_com_urgencia(origem_lat, origem_lon, pedidos):
+        if not pedidos: return []
+        
+        unvisited = [p.copy() for p in pedidos]
+        current_lat, current_lon = float(origem_lat), float(origem_lon)
+        rota_ordenada = []
+        
+        while unvisited:
+            best_score = float('inf')
+            best_idx = -1
+            for i, p in enumerate(unvisited):
+                dist = haversine(current_lat, current_lon, float(p['lat']), float(p['lon']))
+                bonus = 8 if p.get('urgente') else 0 
+                score = dist - bonus
+                if score < best_score:
+                    best_score = score
+                    best_idx = i
+            next_p = unvisited.pop(best_idx)
+            next_p['status_entrega'] = 'Pendente'
+            rota_ordenada.append(next_p)
+            current_lat, current_lon = float(next_p['lat']), float(next_p['lon'])
+            
+        melhoria = True
+        iteracoes = 0
+        while melhoria and iteracoes < 100:
+            melhoria = False
+            iteracoes += 1
+            for i in range(len(rota_ordenada) - 1):
+                for j in range(i + 1, len(rota_ordenada)):
+                    if j - i == 1: continue
+                    
+                    lat_prev = float(rota_ordenada[i-1]['lat']) if i > 0 else float(origem_lat)
+                    lon_prev = float(rota_ordenada[i-1]['lon']) if i > 0 else float(origem_lon)
+                    
+                    lat_i, lon_i = float(rota_ordenada[i]['lat']), float(rota_ordenada[i]['lon'])
+                    lat_j, lon_j = float(rota_ordenada[j]['lat']), float(rota_ordenada[j]['lon'])
+                    
+                    lat_next = float(rota_ordenada[j+1]['lat']) if j+1 < len(rota_ordenada) else float(origem_lat)
+                    lon_next = float(rota_ordenada[j+1]['lon']) if j+1 < len(rota_ordenada) else float(origem_lon)
+                    
+                    dist_atual = haversine(lat_prev, lon_prev, lat_i, lon_i) + \
+                                 haversine(lat_j, lon_j, lat_next, lon_next)
+                    
+                    dist_nova = haversine(lat_prev, lon_prev, lat_j, lon_j) + \
+                                haversine(lat_i, lon_i, lat_next, lon_next)
+                                
+                    if dist_nova < dist_atual - 0.05:
+                        rota_ordenada[i:j+1] = list(reversed(rota_ordenada[i:j+1]))
+                        melhoria = True
+                        
+        return rota_ordenada
+
+    # --- OTIMIZAÇÃO, GESTÃO DE VEÍCULOS E GERAÇÃO DA ROTA ---
+    st.divider()
+    st.subheader("🗺️ Geração da Rota, Veículos & Impressão")
+    
+    col_veiculo_sel, col_mot_sel = st.columns(2)
+    with col_veiculo_sel:
+        veiculo_escolhido = st.selectbox("🚗 Selecione o Veículo Responsável:", options=FROTA_UNIAO)
+    with col_mot_sel:
+        nome_motorista = st.text_input("👨‍✈️ Nome do Motorista (Opcional):", placeholder="Ex: Roberto")
+    
+    pedidos_prontos = [p for p in st.session_state.pendentes if p.get('status', 'espera') == 'rota']
+
+    if st.button("🗺️ Gerar Rota para o Veículo", type="primary"):
+        if not pedidos_prontos:
+            st.warning("O veículo está vazio! Embarque pelo menos um pedido no Galpão para gerar a rota.")
+        else:
+            with st.spinner("Otimizando rota com algoritmo avançado para evitar cruzamentos..."):
+                lat_o, lon_o = geocodificar("Rua Doutor Ivom Rodrigues Pereira, 5078, Franca, SP, Brasil")
+                if not (lat_o and lon_o):
+                    st.error("Erro ao localizar endereço base.")
+                else:
+                    enderecos_validos = [p for p in pedidos_prontos if p.get('lat') and p.get('lon')]
+                    if enderecos_validos:
+                        ordem_entregas = otimizar_rota_com_urgencia(lat_o, lon_o, enderecos_validos)
+                        
+                        origem_link = "Rua Doutor Ivom Rodrigues Pereira, 5078, Franca, SP".replace(" ", "+")
+                        pontos = "|".join([f"{p['endereco']}, Franca, SP".replace(" ", "+") for p in ordem_entregas])
+                        link_maps = f"https://www.google.com/maps/dir/?api=1&origin={origem_link}&destination={origem_link}&waypoints={pontos}"
+                        
+                        historico = [r for r in st.session_state.historico if (time.time() - r.get("timestamp", 0)) <= 172800]
+                        
+                        historico.insert(0, {
+                            "timestamp": time.time(), 
+                            "data_formatada": datetime.now().strftime("%d/%m/%Y %H:%M"), 
+                            "veiculo": veiculo_escolhido,
+                            "motorista": nome_motorista or "Não informado", 
+                            "entregas": ordem_entregas, 
+                            "link_maps": link_maps,
+                            "link_rastreamento": "" 
+                        })
+                        st.session_state.historico = historico
+                        salvar_historico(historico)
+
+                        # Remove apenas pelo uid específico os pedidos roteirizados da fila de embarque
+                        uids_roteirizados = {p['uid'] for p in enderecos_validos}
+                        st.session_state.pendentes = [p for p in st.session_state.pendentes if p['uid'] not in uids_roteirizados]
+                        salvar_pendentes(st.session_state.pendentes)
+                        st.rerun()
+                    else:
+                        st.error("Não foram encontrados endereços válidos para criar a rota.")
+
+    # --- HISTÓRICO DE ROTAS, CHECK-IN POR PARADA E RASTREAMENTO AO VIVO ---
+    st.divider()
+    st.subheader("🕒 Histórico de Rotas, Status de Entregas & Rastreamento (Últimas 48h)")
+    
+    hist = [r for r in st.session_state.historico if (time.time() - r.get("timestamp", 0)) <= 172800]
+
+    if hist:
+        for i, rota in enumerate(hist):
+            veiculo_reg = rota.get('veiculo', 'Veículo Geral')
+            motorista_reg = rota.get('motorista', 'Não informado')
+            with st.expander(f"🚗 [{veiculo_reg}] Rota de {rota['data_formatada']} - Motorista: {motorista_reg} ({len(rota['entregas'])} entregas)", expanded=(i == 0)):
+                
+                st.markdown("### 📍 Check-in de Status por Parada Individual")
+                st.markdown("Atualize o status de cada entrega em tempo real durante o trajeto:")
+                
+                for idx_p, p_item in enumerate(rota['entregas']):
+                    col_cli_info, col_status_sel = st.columns([3, 2])
+                    with col_cli_info:
+                        urg_lbl = f" 🔴 [URG. {p_item.get('horario', '')}]" if p_item.get('urgente') else ""
+                        ped_lbl = f" (Ped: {p_item['pedido_num']})" if p_item.get('pedido_num') else ""
+                        st.markdown(f"**Parada {idx_p+1}:** {p_item['cliente']}{ped_lbl}{urg_lbl}<br><span style='font-size:12px; color:gray;'>{p_item['endereco']}</span>", unsafe_allow_html=True)
+                    
+                    with col_status_sel:
+                        status_atuais = ["Pendente", "Entregue", "Ausente / Não Entregue", "Reagendado"]
+                        status_atual_val = p_item.get('status_entrega', 'Pendente')
+                        idx_default = status_atuais.index(status_atual_val) if status_atual_val in status_atuais else 0
+                        
+                        novo_status = st.selectbox(f"Status Parada {idx_p+1}", options=status_atuais, index=idx_default, key=f"st_parada_{i}_{idx_p}", label_visibility="collapsed")
+                        if novo_status != status_atual_val:
+                            rota['entregas'][idx_p]['status_entrega'] = novo_status
+                            st.session_state.historico = hist
+                            salvar_historico(hist)
+
+                            if novo_status == "Entregue":
+                                uid_target = p_item.get('uid')
+                                if uid_target:
+                                    st.session_state.pendentes = [
+                                        p for p in st.session_state.pendentes
+                                        if p.get('uid') != uid_target
+                                    ]
+                                    salvar_pendentes(st.session_state.pendentes)
+                            st.rerun()
+
+                st.markdown("---")
+                st.markdown("### 📡 Visualização de Rastreamento ao Vivo")
+                st.markdown("Cole o link de compartilhamento do Google Maps ou o código de incorporação (`iframe`) abaixo para visualizar a rota em tempo real direto na tela:")
+                
+                link_atual = rota.get('link_rastreamento', '')
+                novo_link = st.text_input("Link de Rastreamento ao Vivo:", value=link_atual, key=f"link_rastreio_{i}", placeholder="Ex: https://www.google.com/maps/embed?pb=... ou link de compartilhamento")
+                
+                if novo_link != link_atual:
+                    hist[i]['link_rastreamento'] = novo_link
+                    st.session_state.historico = hist
+                    salvar_historico(hist)
+                    st.rerun()
+                
+                if novo_link:
+                    if "<iframe" in novo_link:
+                        components.html(novo_link, height=400)
+                    else:
+                        safe_url = novo_link.replace("&output=embed", "") + "&output=embed" if "output=embed" not in novo_link else novo_link
+                        components.html(f'<iframe src="{safe_url}" width="100%" height="400" style="border:0;" allowfullscreen="" loading="lazy"></iframe>', height=400)
+                
+                st.markdown("---")
+                st.markdown(f"[🔗 Abrir Rota Completa no Google Maps]({rota['link_maps']})", unsafe_allow_html=True)
+                
+                col_b1, col_b2, col_b3 = st.columns([2, 2, 2])
+                with col_b1:
+                    st.download_button(label="📄 Baixar / Re-imprimir PDF", data=gerar_pdf(rota['entregas'], veiculo_reg, motorista_reg), file_name=f"LoGuii_{veiculo_reg.replace(' ', '_')}_{i}.pdf", mime="application/pdf", key=f"dl_hist_{i}", type="primary")
+                with col_b2:
+                    if st.button("✏️ Devolver para o Galpão", key=f"edit_hist_{i}"):
+                        for p_hist in rota['entregas']:
+                            if p_hist.get('status_entrega') != 'Entregue':
+                                p_hist['uid'] = f"hist_{time.time()}_{p_hist['cliente']}"
+                                p_hist['status'] = 'espera' 
+                                st.session_state.pendentes.append(p_hist)
+                        salvar_pendentes(st.session_state.pendentes)
+                        hist.pop(i)
+                        st.session_state.historico = hist
+                        salvar_historico(hist)
+                        st.rerun()
+                with col_b3:
+                    if st.button("🗑️ Excluir Rota", key=f"del_hist_{i}", type="secondary"):
+                        hist.pop(i)
+                        st.session_state.historico = hist
+                        salvar_historico(hist)
+                        st.rerun()
+    else:
+        st.info("Nenhuma rota salva ainda.")
